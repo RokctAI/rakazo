@@ -68,7 +68,8 @@ function handlers(): BackgroundJobHandlers {
   };
 }
 
-const LAST_ATTEMPT = { number: 1, max: 1 };
+// The first try of a job; the queue now retries, so it is the last only when the job allows one try.
+const FIRST_TRY = { number: 1, max: expect.any(Number) };
 const WHERE = { spaceId: "space-1", botId: "bot-1", receivedAt: 0 };
 
 describe("InMemoryJobQueue", () => {
@@ -296,11 +297,7 @@ describe("InMemoryJobQueue", () => {
     await vi.advanceTimersByTimeAsync(999);
     expect(target["run.continue"]).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
-    expect(target["run.continue"]).toHaveBeenCalledWith(
-      { runId: "run-1" },
-      undefined,
-      LAST_ATTEMPT,
-    );
+    expect(target["run.continue"]).toHaveBeenCalledWith({ runId: "run-1" }, undefined, FIRST_TRY);
     await queue.close();
   });
 
@@ -326,7 +323,7 @@ describe("InMemoryJobQueue", () => {
     expect(target["computer.sleep"]).toHaveBeenCalledWith(
       { computerId: "new" },
       undefined,
-      LAST_ATTEMPT,
+      FIRST_TRY,
     );
 
     await queue.enqueue({
@@ -358,7 +355,7 @@ describe("InMemoryJobQueue", () => {
     expect(target["messaging.send"]).toHaveBeenCalledExactlyOnceWith(
       { outboundId: "kept" },
       undefined,
-      LAST_ATTEMPT,
+      FIRST_TRY,
     );
     await queue.close();
   });
@@ -387,7 +384,7 @@ describe("InMemoryJobQueue", () => {
     expect(target["run.continue"]).toHaveBeenCalledWith(
       { runId: "backed-off" },
       undefined,
-      LAST_ATTEMPT,
+      FIRST_TRY,
     );
     await queue.close();
   });
@@ -434,7 +431,7 @@ describe("InMemoryJobQueue", () => {
     expect(target["routine.wakeup"]).toHaveBeenCalledWith(
       { routineId: "edited", scheduledFor: due.toISOString() },
       undefined,
-      LAST_ATTEMPT,
+      FIRST_TRY,
     );
     await vi.advanceTimersByTimeAsync(4000);
     expect(target["routine.wakeup"]).toHaveBeenCalledTimes(1);
@@ -474,7 +471,8 @@ describe("InMemoryJobQueue", () => {
     expect(target["run.continue"]).toHaveBeenCalledWith(
       { runId: "backed-off" },
       undefined,
-      LAST_ATTEMPT,
+      // One try already failed, so this is the second of three.
+      { number: 2, max: 3 },
     );
     await queue.close();
   });
@@ -507,11 +505,7 @@ describe("InMemoryJobQueue", () => {
     });
     await vi.advanceTimersByTimeAsync(1_000);
     expect(target["run.continue"]).toHaveBeenCalledTimes(1);
-    expect(target["run.continue"]).toHaveBeenCalledWith(
-      { runId: "revived" },
-      undefined,
-      LAST_ATTEMPT,
-    );
+    expect(target["run.continue"]).toHaveBeenCalledWith({ runId: "revived" }, undefined, FIRST_TRY);
     await queue.close();
   });
 
@@ -535,11 +529,7 @@ describe("InMemoryJobQueue", () => {
     });
     await vi.advanceTimersByTimeAsync(1_000);
     expect(target["run.continue"]).toHaveBeenCalledTimes(1);
-    expect(target["run.continue"]).toHaveBeenCalledWith(
-      { runId: "fresh" },
-      undefined,
-      LAST_ATTEMPT,
-    );
+    expect(target["run.continue"]).toHaveBeenCalledWith({ runId: "fresh" }, undefined, FIRST_TRY);
     await queue.close();
   });
 
@@ -704,7 +694,7 @@ describe("InMemoryJobQueue", () => {
     expect(target["run.continue"]).toHaveBeenCalledWith(
       { runId: "run-traced" },
       undefined,
-      LAST_ATTEMPT,
+      FIRST_TRY,
     );
     expect(sink.events.some((event) => event.message === "job.completed")).toBe(true);
     expect(

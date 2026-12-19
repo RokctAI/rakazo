@@ -33,10 +33,16 @@ export function dispatchJob(
   );
 }
 
-const LAST_ATTEMPT = { number: 1, max: 1 } as const;
-
 /** Graphile's default when a job sets no cap. */
 const DEFAULT_JOB_MAX_ATTEMPTS = 25;
+
+/**
+ * Graphile's wait before the next try of a failed job: e^min(attempts, 10) seconds, so about 3 s,
+ * 7 s, 20 s, ... up to about 6 hours. `attempts` counts the tries that already failed.
+ */
+export function jobRetryDelayMs(attempts: number): number {
+  return Math.round(Math.exp(Math.min(Math.max(attempts, 1), 10)) * 1000);
+}
 
 interface QueuedJob {
   name: BackgroundJob["name"];
@@ -158,9 +164,16 @@ export class InMemoryJobQueue implements JobPublisher, JobQueueOrder, JobWorkerH
   async cancelIn(_tx: JobTransaction, replaceKey: string): Promise<void> {
     const job = this.existingJob(replaceKey);
     if (job) job.ended = true;
+    this.endRunning(replaceKey);
+  }
+
+  /** As Graphile does for a locked job it is asked to remove: the try runs on but is not retried. */
+  private endRunning(replaceKey: string): void {
+    for (const job of this.running.keys()) if (job.replaceKey === replaceKey) job.ended = true;
   }
 
   async cancel(replaceKey: string): Promise<void> {
+    this.endRunning(replaceKey);
     const closing = this.closingJobs.findIndex((job) => job.replaceKey === replaceKey);
     if (closing >= 0) this.closingJobs.splice(closing, 1);
     const timer = this.keyed.get(replaceKey);
@@ -272,14 +285,16 @@ export class InMemoryJobQueue implements JobPublisher, JobQueueOrder, JobWorkerH
   private dispatch(handlers: BackgroundJobHandlers, job: QueuedJob): Promise<void> {
     this.running.set(job, Date.now());
     const unpacked = unwrapJobPayload(job.payload);
+    // Handlers see the try they are on, as under Graphile, so a give-up step runs only on the last one.
+    const attempt = { number: job.attempts + 1, max: job.maxAttempts };
     const active = runCorrelatedJob({
       name: job.name,
       payload: unpacked.payload,
       correlation: unpacked.correlation,
-      // Nothing here retries a failed job, so every try is the last one.
-      run: () => dispatchJob(handlers, job.name, unpacked.payload, undefined, LAST_ATTEMPT),
+      run: () => dispatchJob(handlers, job.name, unpacked.payload, undefined, attempt),
     }).catch(() => {
       this.failures.set(job.name, (this.failures.get(job.name) ?? 0) + 1);
+      this.retryLater(job);
     });
     this.active.add(active);
     void active.finally(() => {
@@ -287,6 +302,27 @@ export class InMemoryJobQueue implements JobPublisher, JobQueueOrder, JobWorkerH
       this.running.delete(job);
     });
     return active;
+  }
+
+  /**
+   * Like Graphile: a failed job is tried again after a growing wait until it has used its attempts.
+   * Not when it was cancelled meanwhile, or a newer job under its key replaced it while it ran.
+   * While the queue closes, a retry is a delayed job, so it is discarded like any other.
+   */
+  private retryLater(job: QueuedJob): void {
+    job.attempts += 1;
+    if (job.ended || job.attempts >= job.maxAttempts) return;
+    if (job.replaceKey && this.existingJob(job.replaceKey)) return;
+    if (this.closed || this.stopped) return;
+    const retry: QueuedJob = {
+      ...job,
+      availableAt: new Date(Date.now() + jobRetryDelayMs(job.attempts)),
+    };
+    if (this.closing) {
+      this.enqueueWhileClosing(retry);
+      return;
+    }
+    this.schedule(retry);
   }
 
   async close(): Promise<void> {
